@@ -24,16 +24,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       # go-version-file resolves the exact toolchain pinned in go.mod so all
       # three OSes build against the same compiler version the project
       # targets; check-latest avoids a stale actions/setup-go cache missing a
       # recently released patch version.
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7
         with:
           go-version-file: go.mod
           check-latest: true
@@ -46,7 +47,7 @@ jobs:
       # `npm run build`. One leg is enough since the output isn't OS-specific.
       - name: Set up Node (web UI frontend drift check)
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7
         with:
           node-version: 22
           cache: npm
