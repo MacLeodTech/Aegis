@@ -61,6 +61,19 @@ type Phase struct {
 	requirePattern *regexp.Regexp
 	requireCount   int
 	requireHint    string
+
+	// markerRe, when set, narrows pending()/complete() to only the PENDING
+	// markers it matches (a per-component unit owns just its own markers in a
+	// file that several units share). nil means any `<!-- PENDING`.
+	markerRe *regexp.Regexp
+	// expand, when set, is called once when the drive reaches this phase. It
+	// may split the phase into smaller units (each its own fresh context) and
+	// returns them; the phase itself then runs after them to mop up whatever
+	// remains. nil/empty means run the phase as-is.
+	expand func(st *State, runDir string) []Phase
+	// after runs deterministic work once the units that precede this phase have
+	// finished and before the phase's own completion check.
+	after func(st *State, runDir string)
 }
 
 // PhaseParams carries everything a per-phase prompt needs to orient a fresh
@@ -110,7 +123,7 @@ const threatModelSkill = "threat-modeling"
 var ThreatModelPhases = []Phase{
 	{name: "architecture", setup: true, globs: []string{"0.1-architecture.md"}, promptFn: phasePromptArchitecture, tools: setupPhaseTools},
 	{name: "data-flow-diagram", globs: []string{"1.1-model.mmd", "1-model.md"}, promptFn: phasePromptDFD, tools: dfdPhaseTools},
-	{name: "framework-analysis", globs: []string{"2-*-analysis.md"}, promptFn: phasePromptAnalysis, tools: fillPhaseTools},
+	{name: "framework-analysis", globs: []string{"2-*-analysis.md"}, promptFn: phasePromptAnalysis, tools: fillPhaseTools, expand: expandAnalysisUnits, after: finishAnalysisUnits},
 	{name: "findings", globs: []string{"3-findings.md"}, promptFn: phasePromptFindings, tools: fillPhaseTools},
 	{name: "assessment", globs: []string{"0-assessment.md", "inventory.yaml"}, promptFn: phasePromptAssessment, tools: assessmentPhaseTools},
 }
@@ -343,7 +356,7 @@ func (ph Phase) pending(runDir string) []string {
 	}
 	var out []string
 	for _, f := range files {
-		if fileHasPendingMarker(f) {
+		if ph.fileHasPending(f) {
 			if rel, err := filepath.Rel(runDir, f); err == nil {
 				out = append(out, filepath.ToSlash(rel))
 			} else {
@@ -367,7 +380,7 @@ func (ph Phase) complete(runDir string) bool {
 		return false
 	}
 	for _, f := range files {
-		if fileHasPendingMarker(f) {
+		if ph.fileHasPending(f) {
 			return false
 		}
 	}
@@ -425,6 +438,23 @@ func countPatternMatches(files []string, re *regexp.Regexp) int {
 // countPatternMatches' reads — generated report/findings files are far
 // smaller than this in practice.
 const maxPhaseFileSize = 1 << 20 // 1 MiB
+
+// fileHasPending reports whether f carries a PENDING marker this phase owns:
+// any marker, or only those matching markerRe for a per-unit phase.
+func (ph Phase) fileHasPending(path string) bool {
+	if ph.markerRe == nil {
+		return fileHasPendingMarker(path)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() > maxPhaseFileSize {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return ph.markerRe.Match(data)
+}
 
 // fileHasPendingMarker reports whether one file still contains the `<!-- PENDING`
 // prefix scaffold.py writes for unfilled sections. Mirrors scanPendingMarkers'
@@ -523,6 +553,9 @@ func (st *State) runDir() string {
 // ctx cancel) — matching the generic drive's contract so the caller's tail logic
 // (the P38.6 floor check, cost trailer) is unchanged.
 func Run(ctx context.Context, st *State, phases []Phase) error {
+	// Own the slice: units may be spliced in and a phase's expand cleared, and
+	// the caller's plan (often the package-level ThreatModelPhases) must not change.
+	phases = append([]Phase(nil), phases...)
 	st.plan = phases
 	stopHeartbeat := st.startHeartbeat() // P50.4: periodic sign-of-life during long turns
 	defer stopHeartbeat()
@@ -534,10 +567,34 @@ func Run(ctx context.Context, st *State, phases []Phase) error {
 	restoreTools := func() {}
 	defer func() { restoreTools() }()
 
-	for pi := range phases {
+	for pi := 0; pi < len(phases); pi++ {
 		ph := phases[pi]
 		runDir := st.runDir()
 		st.repairSkillAssets()
+		if ph.expand != nil {
+			// Split the phase into per-unit phases (fresh context each), then
+			// re-enter the loop at the first unit. The phase itself follows the
+			// units with expand cleared, so this runs once.
+			rest := ph
+			rest.expand = nil
+			units := ph.expand(st, runDir)
+			if len(units) > 0 {
+				spliced := append([]Phase{}, phases[:pi]...)
+				spliced = append(spliced, units...)
+				spliced = append(spliced, rest)
+				spliced = append(spliced, phases[pi+1:]...)
+				phases = spliced
+				st.plan = phases
+				fmt.Fprintf(st.ErrOut, "\n[notice: %s phase split into %d bounded units]\n", ph.label(), len(units))
+				pi--
+				continue
+			}
+			phases[pi] = rest
+			ph = rest
+		}
+		if ph.after != nil {
+			ph.after(st, runDir)
+		}
 		restoreTools()
 		restoreTools = st.scopeTools(ph)
 		if ph.complete(runDir) {
